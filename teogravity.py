@@ -22,13 +22,13 @@ import time
 import urllib.request
 import urllib.parse
 
-VERSION = "0.2.1"
+VERSION = "0.4.0"
 ROOT = Path(__file__).resolve().parent
 STATE = Path.home() / (".local/state/teogravity" if sys.platform == "linux" else "Library/Application Support/TeoGravity")
 CONFIG = STATE / "config.json"
 DEFAULT_APP = Path.home() / "Applications/TeoGravity.app"
 LS_REL = Path("Contents/Resources/bin/language_server")
-PATCHES = ((b"ineligible", b"inexigible", 13), (b"https_proxy", b"AG_LS_PROXY", 1))
+PATCHES = ((b"ineligible", b"inexigible", "ineligible"), (b"https_proxy", b"AG_LS_PROXY", "https_proxy"))
 
 
 class Error(Exception):
@@ -232,10 +232,6 @@ def cli_command(binary, arguments):
         flag = value.split("=", 1)[0]
         if flag in ("--agent", "-p", "--print", "--prompt", "--remote-agent") or (value.startswith("-p") and not value.startswith("--")):
             raise Error("TeoGravity запускает обычный интерактивный CLI без --agent и headless-режима.")
-        if flag in ("--continue", "--conversation", "--resume", "-c", "-r") or (
-            value.startswith(("-c", "-r")) and not value.startswith("--")
-        ):
-            raise Error("Нужна новая default-сессия: тип агента в старой беседе не проверен. См. docs/QUOTA.md.")
     if forwarded and not forwarded[0].startswith("-"):
         raise Error("Основной запуск предназначен для интерактивного CLI, не для API/ACP-моста.")
     return [str(binary)] + forwarded
@@ -304,13 +300,21 @@ def load_config(path=CONFIG):
     return c
 
 
-def patch_bytes(data):
-    for old, new, expected in PATCHES:
-        if len(old) != len(new) or data.count(old) != expected or data.count(new):
+def patch_bytes(data, spec=None):
+    spec = manifest() if spec is None else spec
+    expected = spec["expected_rewrites"]
+    for old, new, key in PATCHES:
+        count = expected.get(key)
+        if len(old) != len(new) or count is None or data.count(old) != count or data.count(new):
             raise Error("Сигнатуры не совпали с проверенной сборкой. Патч остановлен.")
     for old, new, _ in PATCHES:
         data = data.replace(old, new)
     return data
+
+
+def desktop_path(config):
+    base = Path(config["app"])
+    return base.with_name(f"{base.stem}-{manifest()['version']}.app")
 
 
 def verify_original(source, spec):
@@ -326,13 +330,27 @@ def verify_original(source, spec):
     return info
 
 
+def verify_prepared(destination, spec):
+    receipt_path = STATE / "installation.json"
+    if destination.is_symlink() or not destination.is_dir() or not receipt_path.is_file():
+        return False
+    receipt = json.loads(receipt_path.read_text())
+    if receipt.get("base_version") != spec["version"] or digest(destination / LS_REL) != receipt.get("patched_ls_sha256"):
+        return False
+    run(["/usr/bin/codesign", "--verify", "--deep", "--strict", destination])
+    return True
+
+
 def prepare(args):
     mac_only()
     source = Path(args.source).expanduser().absolute()
-    destination = DEFAULT_APP
+    destination = desktop_path(load_config())
     spec = manifest()
     verify_original(source, spec)
     if destination.exists() or destination.is_symlink():
+        if verify_prepared(destination, spec):
+            print(f"Проверенная копия уже установлена: {destination}")
+            return
         raise Error(f"{destination} уже существует. Сохраните/переименуйте её перед переустановкой.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -341,7 +359,7 @@ def prepare(args):
         copy = Path(tmp) / "TeoGravity.app"
         run(["/usr/bin/ditto", source, copy])
         server = copy / LS_REL
-        data = patch_bytes(server.read_bytes())
+        data = patch_bytes(server.read_bytes(), spec)
         server.write_bytes(data)
         run(["/usr/bin/codesign", "--force", "--sign", "-", server])
         entitlements = plistlib.loads(run(["/usr/bin/codesign", "-d", "--entitlements", ":-", source]).stdout)
@@ -362,7 +380,7 @@ def prepare(args):
         os.rename(copy, destination)
     atomic_json(STATE / "installation.json", receipt)
     print(f"Локальная копия подготовлена: {destination}")
-    print("Запуск: ./start.command. Войдите своим Google-аккаунтом в отдельном профиле.")
+    print("Запуск: ./start-desktop.command. Войдите своим Google-аккаунтом в отдельном профиле.")
 
 
 def fetch(args):
@@ -381,8 +399,9 @@ def fetch(args):
             if final.scheme != "https" or final.hostname != "storage.googleapis.com":
                 raise Error("Неожиданный адрес скачивания.")
             shutil.copyfileobj(response, output)
-        if Path(temp).stat().st_size != spec["dmg_size"]:
-            raise Error("Размер официального DMG не совпал.")
+        actual = digest(temp)
+        if Path(temp).stat().st_size != spec["dmg_size"] or ("dmg_sha256" in spec and actual != spec["dmg_sha256"]):
+            raise Error("Размер или SHA-256 официального DMG не совпал.")
         run(["/usr/bin/hdiutil", "verify", temp])
         os.rename(temp, archive)
     finally:
@@ -480,12 +499,13 @@ def trace(port):
 def doctor(args):
     mac_only()
     c = load_config()
-    checks = {"configured": True, "version": VERSION, "app_exists": Path(c["app"]).exists()}
+    app = desktop_path(c)
+    checks = {"configured": True, "version": VERSION, "app_version": manifest()["version"], "app_exists": app.exists()}
     if checks["app_exists"]:
-        run(["/usr/bin/codesign", "--verify", "--deep", "--strict", c["app"]])
+        run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
         receipt = json.loads((STATE / "installation.json").read_text())
         checks["copy_signature_valid"] = True
-        checks["installed_ls_matches_receipt"] = digest(Path(c["app"]) / LS_REL) == receipt["patched_ls_sha256"]
+        checks["installed_ls_matches_receipt"] = digest(app / LS_REL) == receipt["patched_ls_sha256"]
         if not checks["installed_ls_matches_receipt"]:
             raise Error("Установленный language_server изменился после установки.")
     if args.network:
@@ -500,7 +520,7 @@ def launch(args):
     mac_only()
     import fcntl
     c = load_config()
-    app = Path(c["app"])
+    app = desktop_path(c)
     executable = app / "Contents/MacOS/Antigravity"
     receipt = json.loads((STATE / "installation.json").read_text())
     if digest(app / LS_REL) != receipt["patched_ls_sha256"]:
@@ -519,7 +539,9 @@ def launch(args):
         with tunnel(c) as ssh:
             print("Туннель проверен:", json.dumps(trace(c["socks_port"]), ensure_ascii=False), flush=True)
             with private_log(STATE / "app.log") as log:
-                proc = subprocess.Popen([str(executable), f"--user-data-dir={profile}"], env=proxy_env(c["socks_port"], profile),
+                proxy = f"socks5://127.0.0.1:{c['socks_port']}"
+                command = [str(executable), f"--user-data-dir={profile}", f"--proxy-server={proxy}"]
+                proc = subprocess.Popen(command, env=proxy_env(c["socks_port"], profile),
                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
                 print("TeoGravity запущен. Закройте приложение или нажмите Ctrl+C для остановки своего туннеля.", flush=True)
                 try:
@@ -545,7 +567,7 @@ def main():
     cfg.add_argument("--port", type=int, default=18935)
     cfg.add_argument("--replace", action="store_true")
     cfg.set_defaults(func=configure)
-    prep = sub.add_parser("prepare", help="Создать копию из официального Antigravity 2.35.2 arm64")
+    prep = sub.add_parser("prepare", help="Создать копию из официального Antigravity App arm64")
     prep.add_argument("--source", default="/Applications/Antigravity.app")
     prep.set_defaults(func=prepare)
     sub.add_parser("fetch", help="Скачать закреплённый официальный DMG и подготовить копию").set_defaults(func=fetch)

@@ -13,26 +13,34 @@ import teogravity as tg
 
 class PatchTests(unittest.TestCase):
     def test_exact_known_signature_counts_only(self):
-        source = b"\x00".join([b"ineligible"] * 13) + b"https_proxy"
+        spec = tg.manifest()
+        count = spec["expected_rewrites"]["ineligible"]
+        source = b"\x00".join([b"ineligible"] * count) + b"https_proxy"
         result = tg.patch_bytes(source)
         self.assertEqual(len(result), len(source))
-        self.assertEqual(result.count(b"inexigible"), 13)
+        self.assertEqual(result.count(b"inexigible"), count)
         self.assertEqual(result.count(b"AG_LS_PROXY"), 1)
         self.assertNotIn(b"ineligible", result)
 
     def test_unknown_or_partial_build_refused(self):
-        for source in (b"ineligible", b"ineligible" * 14 + b"https_proxy",
-                       b"ineligible" * 13, b"ineligible" * 13 + b"https_proxy" * 2,
-                       b"ineligible" * 13 + b"https_proxy" + b"AG_LS_PROXY"):
+        spec = tg.manifest()
+        count = spec["expected_rewrites"]["ineligible"]
+        for source in (b"ineligible", b"ineligible" * (count + 1) + b"https_proxy",
+                       b"ineligible" * count, b"ineligible" * count + b"https_proxy" * 2,
+                       b"ineligible" * count + b"https_proxy" + b"AG_LS_PROXY"):
             with self.subTest(source=len(source)), self.assertRaises(tg.Error):
                 tg.patch_bytes(source)
+
+    def test_new_build_has_its_own_destination(self):
+        old = Path("/apps/TeoGravity.app")
+        self.assertEqual(tg.desktop_path({"app": str(old)}), old.with_name(f"TeoGravity-{tg.manifest()['version']}.app"))
 
     def test_modified_source_refused_even_with_matching_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "Antigravity.app"
             (source / "Contents").mkdir(parents=True)
             (source / "Contents/Info.plist").write_bytes(plistlib.dumps({
-                "CFBundleShortVersionString": "2.35.2", "CFBundleIdentifier": "com.google.antigravity"}))
+                "CFBundleShortVersionString": tg.manifest()["version"], "CFBundleIdentifier": "com.google.antigravity"}))
             with mock.patch.object(tg, "run"), mock.patch.object(tg, "digest", return_value="wrong"):
                 with self.assertRaisesRegex(tg.Error, "SHA-256"):
                     tg.verify_original(source, tg.manifest())
@@ -42,7 +50,7 @@ class PatchTests(unittest.TestCase):
             source = Path(tmp) / "Antigravity.app"
             (source / "Contents").mkdir(parents=True)
             (source / "Contents/Info.plist").write_bytes(plistlib.dumps({
-                "CFBundleShortVersionString": "2.35.2", "CFBundleIdentifier": "com.google.antigravity"}))
+                "CFBundleShortVersionString": tg.manifest()["version"], "CFBundleIdentifier": "com.google.antigravity"}))
             spec = tg.manifest()
             with mock.patch.object(tg, "run") as run, mock.patch.object(tg, "digest", return_value=spec["language_server_sha256"]):
                 tg.verify_original(source, spec)
@@ -55,7 +63,7 @@ class PatchTests(unittest.TestCase):
             source = Path(tmp) / "Fake.app"
             (source / "Contents").mkdir(parents=True)
             (source / "Contents/Info.plist").write_bytes(plistlib.dumps({
-                "CFBundleShortVersionString": "2.35.2", "CFBundleIdentifier": "other"}))
+                "CFBundleShortVersionString": tg.manifest()["version"], "CFBundleIdentifier": "other"}))
             with mock.patch.object(tg, "run") as run:
                 with self.assertRaises(tg.Error):
                     tg.verify_original(source, tg.manifest())
@@ -123,10 +131,10 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(tg.cli_command(Path("/official/agy"), []), ["/official/agy"])
         self.assertEqual(tg.cli_command(Path("/official/agy"), ["--", "--effort", "medium"]), ["/official/agy", "--effort", "medium"])
 
-    def test_unverified_conversation_agent_cannot_be_resumed(self):
+    def test_continuing_a_conversation_passes_to_cli(self):
         for args in (["--continue"], ["-c"], ["--resume=id"], ["--conversation", "id"], ["-rid"]):
-            with self.subTest(args=args), self.assertRaisesRegex(tg.Error, "default"):
-                tg.cli_command(Path("/official/agy"), args)
+            with self.subTest(args=args):
+                self.assertEqual(tg.cli_command(Path("/official/agy"), args), ["/official/agy", *args])
 
     def test_custom_agent_and_per_request_headless_rejected(self):
         for args in (["--agent", "custom"], ["--agent=custom"], ["-p", "hi"], ["-phi"],

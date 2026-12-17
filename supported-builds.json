@@ -1,12 +1,16 @@
 {
   "macos-arm64": {
-    "version": "2.35.2",
-    "language_server_sha256": "8b11ecde9d089ebbe4511871e75bd046e04f33865c27b617e29a3c237a2bd575",
-    "official_dmg_url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.35.2-4585983447007232/darwin-arm/Antigravity.dmg",
-    "dmg_size": 242102864,
+    "version": "2.41.2",
+    "language_server_sha256": "1967ddff222a46bebe8b82896958be45c7d7e3e4fef546b54a903f88091a28f4",
+    "official_dmg_url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.41.2-6477684595884032/darwin-arm/Antigravity.dmg",
+    "dmg_size": 259027038,
     "google_team_id": "EQHXZ8M8AV",
-    "expected_rewrites": {"ineligible": 13, "https_proxy": 1},
-    "verified_on": "2026-11-28"
+    "expected_rewrites": {
+      "ineligible": 25,
+      "https_proxy": 1
+    },
+    "verified_on": "2026-12-17",
+    "dmg_sha256": "60356ef7daa07e826567e5f6e6e2408c51acc0d0bdfca0e70996095739382ae4"
   },
   "cli-patch-linux-x64": {
     "version": "1.5.19",
