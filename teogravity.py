@@ -440,7 +440,8 @@ def proxy_env(port, profile):
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         env["HOME"] = str(home)
         if sys.platform == "darwin":
-            env["CFFIXED_USER_HOME"] = str(home)
+            # Keep macOS Keychain lookup on the user's real Foundation home.
+            env.pop("CFFIXED_USER_HOME", None)
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
             env.pop(key, None)
     url = f"socks5://127.0.0.1:{port}"

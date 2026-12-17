@@ -108,6 +108,16 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cli["HTTPS_PROXY"], "socks5://127.0.0.1:18936")
             self.assertNotIn("AG_LS_PROXY", cli)
 
+    @mock.patch.object(tg, "NEXT", True)
+    @mock.patch.object(sys, "platform", "darwin")
+    @mock.patch.dict(os.environ, CFFIXED_USER_HOME="/temporary-home")
+    def test_next_keeps_macos_keychain_lookup_on_system_home(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tg, "STATE", Path(tmp)):
+            for env in (tg.cli_environment(18936), tg.proxy_env(18936, Path(tmp) / "profile")):
+                self.assertNotIn("CFFIXED_USER_HOME", env)
+                self.assertEqual(Path(env["HOME"]).parent, Path(tmp))
+            self.assertEqual(os.environ["CFFIXED_USER_HOME"], "/temporary-home")
+
     def test_next_rejects_redirect_to_stable(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp):
             stable, _, _ = tg.installation_paths(False)
