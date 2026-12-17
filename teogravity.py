@@ -38,6 +38,8 @@ def installation_paths(preview):
 NEXT = False
 STATE, CONFIG, DEFAULT_APP = installation_paths(NEXT)
 LS_REL = Path("Contents/Resources/bin/language_server")
+LSREGISTER = Path("/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+                  "LaunchServices.framework/Support/lsregister")
 PATCHES = ((b"ineligible", b"inexigible", "ineligible"), (b"https_proxy", b"AG_LS_PROXY", "https_proxy"))
 
 
@@ -609,6 +611,32 @@ def prepare_desktop_profile(profile, home):
         atomic_json(path, settings)
 
 
+def unregister_idle_previews():
+    """Keep inactive preview bundles from receiving the promoted app's notifications."""
+    import fcntl
+    if not LSREGISTER.is_file():
+        return
+    preview, _, app = installation_paths(True)
+    trial = updates_root().with_name("TeoGravity Trial")
+    versioned = desktop_path({"app": str(app)})
+    # Older previews used an unversioned bundle and the same launcher lock.
+    for state, bundle in ((preview, versioned), (preview, app), (trial, trial / "TeoGravity.app")):
+        lock = state / "launcher.lock"
+        if (state.is_symlink() or bundle.is_symlink() or not bundle.is_dir()
+                or not (state / "installation.json").is_file() or not lock.is_file()):
+            continue
+        try:
+            with os.fdopen(os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                run([LSREGISTER, "-u", bundle], timeout=5)
+        except BlockingIOError:
+            continue  # An active preview owns its launcher lock.
+        except (Error, OSError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, Error) and "-10814" in str(exc):
+                continue  # kLSApplicationNotFoundErr: already unregistered.
+            print(f"Не удалось убрать {bundle.name} из Launch Services: {exc}", file=sys.stderr)
+
+
 def launch(args):
     mac_only()
     import fcntl
@@ -616,7 +644,7 @@ def launch(args):
     lock_path = STATE / "launcher.lock"
     if lock_path.is_symlink():
         raise Error("Файл блокировки является симлинком.")
-    with lock_path.open("a+") as lock:
+    with contextlib.ExitStack() as cleanup, lock_path.open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -626,6 +654,8 @@ def launch(args):
         executable = app / "Contents/MacOS/Antigravity"
         prepare_desktop_profile(profile, home)
         with tunnel(c) as ssh:
+            if home is not None:
+                unregister_idle_previews()
             print("Туннель проверен:", json.dumps(trace(c["socks_port"]), ensure_ascii=False), flush=True)
             with private_log(STATE / "app.log") as log:
                 proxy = f"socks5://127.0.0.1:{c['socks_port']}"
@@ -634,6 +664,8 @@ def launch(args):
                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
                 print("TeoGravity запущен. Закройте приложение или нажмите Ctrl+C для остановки своего туннеля.", flush=True)
                 try:
+                    if NEXT and activation()["active"]:
+                        cleanup.callback(unregister_idle_previews)
                     while proc.poll() is None:
                         if ssh.poll() is not None:
                             raise Error("SSH-туннель завершился; запущенная нами копия будет остановлена.")
