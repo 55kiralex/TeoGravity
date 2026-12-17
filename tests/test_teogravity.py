@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import plistlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -12,6 +13,19 @@ import teogravity as tg
 
 
 class PatchTests(unittest.TestCase):
+    @mock.patch.object(tg, "NEXT", True)
+    def test_next_preserves_new_account_and_quota_fields(self):
+        extra = (b"account_ineligible\0unresolvedineligible2006-01-02\0"
+                 + b"ineligible_reason\0" * 6 + b"ineligibleReason\0" * 4)
+        original = (b"ineligible:-keepalive-\0" + b"ccpa_ineligible_\0" * 3
+                    + b"ineligible_tiers\0" * 3 + b"ineligibleTiers\0" * 2
+                    + b"\nineligible\x18\0R\nineligible\x12\0ineligibleReasonsMatch\0name=ineligible,")
+        source = original + extra + b"https_proxy"
+        self.assertEqual(tg.patch_bytes(source), original.replace(b"ineligible", b"inexigible") + extra + b"AG_LS_PROXY")
+        for invalid in (source.replace(b"ccpa_", b"other_"), source + b"ineligible", source + b"inexigible"):
+            with self.assertRaises(tg.Error):
+                tg.patch_bytes(invalid)
+
     def test_exact_known_signature_counts_only(self):
         source = b"\x00".join([b"ineligible"] * 13) + b"https_proxy"
         result = tg.patch_bytes(source)
@@ -63,6 +77,49 @@ class PatchTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_next_config_does_not_replace_stable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def configure(*flags):
+                subprocess.run([sys.executable, str(tg.ROOT / "teogravity.py"), *flags,
+                                "configure", "--ssh-alias", "test-vps"], check=True,
+                               env=dict(os.environ, HOME=tmp), capture_output=True)
+
+            configure()
+            stable = next(Path(tmp).rglob("config.json"))
+            before = stable.read_bytes()
+            configure("--next")
+            self.assertEqual(stable.read_bytes(), before)
+            [preview] = set(Path(tmp).rglob("config.json")) - {stable}
+            old, new = json.loads(before), json.loads(preview.read_bytes())
+            self.assertEqual((old["socks_port"], new["socks_port"]), (18935, 18936))
+            if sys.platform == "darwin":
+                self.assertNotEqual(old["app"], new["app"])
+                self.assertNotEqual(old["profile"], new["profile"])
+
+    def test_next_pins_and_runtime_homes_are_separate(self):
+        self.assertEqual((tg.manifest()["version"], tg.cli_spec()["version"]), ("2.35.2", "1.5.19"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tg, "NEXT", True), \
+                mock.patch.object(tg, "STATE", Path(tmp)):
+            self.assertEqual((tg.manifest()["version"], tg.cli_spec()["version"]), ("2.41.2", "1.5.32"))
+            cli = tg.cli_environment(18936)
+            desktop = tg.proxy_env(18936, Path(tmp) / "profile")
+            self.assertEqual(Path(cli["HOME"]), Path(tmp) / "cli-home")
+            self.assertEqual(Path(desktop["HOME"]), Path(tmp) / "desktop-home")
+            self.assertEqual(cli["HTTPS_PROXY"], "socks5://127.0.0.1:18936")
+            self.assertNotIn("AG_LS_PROXY", cli)
+
+    def test_next_rejects_redirect_to_stable(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp):
+            stable, _, _ = tg.installation_paths(False)
+            preview, _, _ = tg.installation_paths(True)
+            stable.mkdir(parents=True)
+            preview.symlink_to(stable, target_is_directory=True)
+            result = subprocess.run([sys.executable, str(tg.ROOT / "teogravity.py"), "--next",
+                                     "configure", "--ssh-alias", "test-vps"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Симлинк", result.stderr)
+            self.assertFalse((stable / "config.json").exists())
+
     def test_alias_cannot_inject_flags_or_shell(self):
         for alias in ("-oProxyCommand=sh", "me@host", "$(whoami)", "a b", "a;rm", "", "../a"):
             with self.subTest(alias=alias), self.assertRaises(tg.Error):

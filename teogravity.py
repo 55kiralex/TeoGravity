@@ -24,11 +24,28 @@ import urllib.parse
 
 VERSION = "0.2.1"
 ROOT = Path(__file__).resolve().parent
-STATE = Path.home() / (".local/state/teogravity" if sys.platform == "linux" else "Library/Application Support/TeoGravity")
-CONFIG = STATE / "config.json"
-DEFAULT_APP = Path.home() / "Applications/TeoGravity.app"
+
+
+def installation_paths(preview):
+    name = "TeoGravity Next" if preview else "TeoGravity"
+    if sys.platform == "linux":
+        state = Path.home() / ".local/state" / ("teogravity-next" if preview else "teogravity")
+    else:
+        state = Path.home() / "Library/Application Support" / name
+    return state, state / "config.json", Path.home() / "Applications" / (name + ".app")
+
+
+NEXT = False
+STATE, CONFIG, DEFAULT_APP = installation_paths(NEXT)
 LS_REL = Path("Contents/Resources/bin/language_server")
 PATCHES = ((b"ineligible", b"inexigible", 13), (b"https_proxy", b"AG_LS_PROXY", 1))
+# 2.41.2 also has 12 unrelated matches, including quota reset reasons.
+NEXT_FIELDS = (
+    (b"ineligible:-keepalive-", 1), (b"ccpa_ineligible_", 3),
+    (b"ineligible_tiers", 3), (b"ineligibleTiers", 2),
+    (b"\nineligible\x18", 1), (b"R\nineligible\x12", 1),
+    (b"ineligibleReasonsMatch", 1), (b"name=ineligible,", 1),
+)
 
 
 class Error(Exception):
@@ -78,13 +95,18 @@ def atomic_json(path, data):
             os.unlink(name)
 
 
+def builds():
+    pins = json.loads((ROOT / "supported-builds.json").read_text())
+    return pins["next"] if NEXT else pins
+
+
 def manifest():
-    return json.loads((ROOT / "supported-builds.json").read_text())["macos-arm64"]
+    return builds()["macos-arm64"]
 
 
 def cli_spec():
     key = "cli-linux-x64" if sys.platform == "linux" else "cli-macos-arm64"
-    return json.loads((ROOT / "supported-builds.json").read_text())[key]
+    return builds()[key]
 
 
 def check_cli_platform():
@@ -292,8 +314,8 @@ def configure(args):
     print(f"Настройка сохранена локально: {CONFIG}")
 
 
-def load_config(path=CONFIG):
-    path = Path(path)
+def load_config(path=None):
+    path = CONFIG if path is None else Path(path)
     if path.is_symlink() or path.stat().st_mode & 0o077 or path.stat().st_uid != os.getuid():
         raise Error("Конфигурация должна быть обычным файлом с правами 0600.")
     c = json.loads(path.read_text())
@@ -301,14 +323,22 @@ def load_config(path=CONFIG):
     validate_port(c["socks_port"])
     if sys.platform == "darwin" and (not Path(c["app"]).is_absolute() or not Path(c["profile"]).is_absolute()):
         raise Error("Пути приложения и профиля должны быть абсолютными.")
+    if NEXT and sys.platform == "darwin" and (c["app"] != str(DEFAULT_APP) or c["profile"] != str(STATE / "profile")):
+        raise Error("Для --next нужен отдельный профиль. Повторите --next configure.")
     return c
 
 
 def patch_bytes(data):
-    for old, new, expected in PATCHES:
+    patches = PATCHES
+    if NEXT:
+        if data.count(b"ineligible") != 25 or b"inexigible" in data:
+            raise Error("Неизвестная структура language_server для --next.")
+        patches = [(field, field.replace(b"ineligible", b"inexigible"), count)
+                   for field, count in NEXT_FIELDS] + [PATCHES[1]]
+    for old, new, expected in patches:
         if len(old) != len(new) or data.count(old) != expected or data.count(new):
             raise Error("Сигнатуры не совпали с проверенной сборкой. Патч остановлен.")
-    for old, new, _ in PATCHES:
+    for old, new, _ in patches:
         data = data.replace(old, new)
     return data
 
@@ -362,7 +392,7 @@ def prepare(args):
         os.rename(copy, destination)
     atomic_json(STATE / "installation.json", receipt)
     print(f"Локальная копия подготовлена: {destination}")
-    print("Запуск: ./start.command. Войдите своим Google-аккаунтом в отдельном профиле.")
+    print("Запуск: python3 teogravity.py --next launch" if NEXT else "Запуск: ./start-desktop.command")
 
 
 def fetch(args):
@@ -383,6 +413,8 @@ def fetch(args):
             shutil.copyfileobj(response, output)
         if Path(temp).stat().st_size != spec["dmg_size"]:
             raise Error("Размер официального DMG не совпал.")
+        if NEXT and digest(temp) != spec["dmg_sha256"]:
+            raise Error("SHA-256 официального DMG не совпал.")
         run(["/usr/bin/hdiutil", "verify", temp])
         os.rename(temp, archive)
     finally:
@@ -403,6 +435,14 @@ def fetch(args):
 
 def proxy_env(port, profile):
     env = dict(os.environ)
+    if NEXT:
+        home = STATE / ("desktop-home" if profile else "cli-home")
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        env["HOME"] = str(home)
+        if sys.platform == "darwin":
+            env["CFFIXED_USER_HOME"] = str(home)
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+            env.pop(key, None)
     url = f"socks5://127.0.0.1:{port}"
     for key in ("AG_LS_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         env[key] = url
@@ -532,6 +572,7 @@ def launch(args):
 
 
 def main():
+    global NEXT, STATE, CONFIG, DEFAULT_APP
     # Closing the launcher terminal must clean up only its own child processes.
     def interrupted(signum, frame):
         raise KeyboardInterrupt
@@ -539,13 +580,14 @@ def main():
     signal.signal(signal.SIGHUP, interrupted)
     parser = argparse.ArgumentParser(description="TeoGravity — локальная копия Antigravity + собственный VPS")
     parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--next", action="store_true", help="Отдельная тестовая установка App 2.41.2 и CLI 1.5.32")
     sub = parser.add_subparsers(dest="action", required=True)
     cfg = sub.add_parser("configure", help="Сохранить alias своего VPS локально")
     cfg.add_argument("--ssh-alias", required=True)
-    cfg.add_argument("--port", type=int, default=18935)
+    cfg.add_argument("--port", type=int)
     cfg.add_argument("--replace", action="store_true")
     cfg.set_defaults(func=configure)
-    prep = sub.add_parser("prepare", help="Создать копию из официального Antigravity 2.35.2 arm64")
+    prep = sub.add_parser("prepare", help="Создать копию из закреплённого Antigravity App arm64")
     prep.add_argument("--source", default="/Applications/Antigravity.app")
     prep.set_defaults(func=prepare)
     sub.add_parser("fetch", help="Скачать закреплённый официальный DMG и подготовить копию").set_defaults(func=fetch)
@@ -564,6 +606,17 @@ def main():
     cli.set_defaults(func=launch_cli)
     args = parser.parse_args()
     try:
+        NEXT = args.next
+        STATE, CONFIG, DEFAULT_APP = installation_paths(NEXT)
+        if NEXT:
+            if args.action == "cli-patch":
+                raise Error("Для --next доступен только неизменённый официальный CLI.")
+            for path in (STATE, STATE / "profile", STATE / "cli", STATE / "desktop-home",
+                         STATE / "cli-home", STATE / "downloads", DEFAULT_APP):
+                if path.is_symlink():
+                    raise Error(f"Симлинк в тестовой установке: {path}")
+        if args.action == "configure" and args.port is None:
+            args.port = 18936 if NEXT else 18935
         args.func(args)
     except KeyboardInterrupt:
         print("\nTeoGravity остановлен.")
