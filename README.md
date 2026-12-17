@@ -4,6 +4,27 @@
 
 TeoGravity — небольшой установщик и запускатель, не официальный продукт Google. Запросы основной сессии отправляет сам официальный CLI: здесь нет собственного model API-клиента, OmniRoute, подмены User-Agent или API-моста для стороннего агента.
 
+## Тестовый режим `--next`
+
+Без флага остаются App 2.35.2, CLI 1.5.19 и их обычные пути. Для отдельной установки App 2.41.2 на macOS arm64 и официального CLI 1.5.32 на macOS arm64 или Linux x64 поставьте `--next` **перед каждой командой**. Нужен уже проверенный [SSH alias](docs/VPS.md) своего VPS.
+
+```sh
+python3 teogravity.py --next configure --ssh-alias teogravity-vps
+
+# macOS, desktop
+python3 teogravity.py --next fetch
+python3 teogravity.py --next doctor --network
+python3 teogravity.py --next launch
+
+# CLI, после закрытия desktop или вместо него
+python3 teogravity.py --next cli-install
+python3 teogravity.py --next cli
+```
+
+Если App 2.41.2 уже скачан, вместо `fetch` можно выполнить `python3 teogravity.py --next prepare --source /путь/к/Antigravity.app`. Для новой копии действуют [те же изменения подписи и ограничения](#что-меняется-в-дополнительной-desktop-копии). Не обновляйте её из приложения. Режим `cli-patch` для `--next` отключён.
+
+Next использует порт `18936`, приложение `~/Applications/TeoGravity Next.app` и каталог `~/Library/Application Support/TeoGravity Next/` на Mac либо `~/.local/state/teogravity-next/` на Linux. У клиентов раздельные домашние каталоги, поэтому привычные настройки и плагины могут быть недоступны. Браузер и системная связка ключей могут оставаться общими. Вход и ответ модели проверьте самостоятельно. [Результаты проверки](docs/VERIFICATION.md).
+
 ## Установка через агента
 
 Передайте этот текст своему агенту с доступом к терминалу, например Codex или OpenCode. У вас должен быть доступ к приватному репозиторию TeoGravity и к своему VPS.
