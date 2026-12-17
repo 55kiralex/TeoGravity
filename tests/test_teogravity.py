@@ -222,6 +222,36 @@ class ConfigTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    @mock.patch.object(tg, "run")
+    def test_notification_routing_skips_running_or_linked_previews(self, run):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Path, "home", return_value=Path(tmp)):
+            preview, _, app = tg.installation_paths(True)
+            trial = tg.updates_root().with_name("TeoGravity Trial")
+            for state in (preview, trial):
+                state.mkdir(parents=True)
+                (state / "launcher.lock").touch()
+                (state / "installation.json").write_text("{}")
+            app.mkdir(parents=True)
+            other = trial / "TeoGravity.app"
+            other.symlink_to(app, target_is_directory=True)
+            with mock.patch.object(tg, "LSREGISTER", Path(sys.executable)):
+                with (preview / "launcher.lock").open() as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    tg.unregister_idle_previews()
+                    run.assert_not_called()
+                tg.unregister_idle_previews()
+                self.assertEqual([call.args[0][1:] for call in run.call_args_list], [["-u", app]])
+                other.unlink()
+                other.mkdir()
+                run.reset_mock()
+                tg.unregister_idle_previews()
+                self.assertEqual([call.args[0][2] for call in run.call_args_list], [app, other])
+                run.side_effect = tg.Error("lsregister: failed to scan: -10814")
+                with mock.patch("sys.stderr") as stderr:
+                    tg.unregister_idle_previews()
+                    stderr.write.assert_not_called()
+
     def test_primary_cli_is_plain_interactive_without_agent_or_print(self):
         self.assertEqual(tg.cli_command(Path("/official/agy"), []), ["/official/agy"])
         self.assertEqual(tg.cli_command(Path("/official/agy"), ["--", "--effort", "medium"]), ["/official/agy", "--effort", "medium"])
