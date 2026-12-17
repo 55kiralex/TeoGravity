@@ -1,4 +1,5 @@
 import contextlib
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -21,12 +22,13 @@ def history(home, session):
         db.executescript("""
             CREATE TABLE search_schema_version (version integer);
             INSERT INTO search_schema_version VALUES (3);
-            CREATE TABLE conversation_summaries (conversation_id text primary key);
+            CREATE TABLE conversation_summaries (conversation_id text primary key,
+                project_id text default 'outside-of-project', workspace_uris text default '');
             CREATE TABLE conversation_parents (conversation_id text primary key, parent_id text);
             CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, title);
         """)
         with db:
-            db.execute("INSERT INTO conversation_summaries VALUES (?)", (session,))
+            db.execute("INSERT INTO conversation_summaries (conversation_id) VALUES (?)", (session,))
             db.execute("INSERT INTO conversations_fts VALUES (?, 'test')", (session,))
     with contextlib.closing(sqlite3.connect(root / "conversations" / (session + ".db"))) as db:
         db.execute("CREATE TABLE steps (id int)")
@@ -71,6 +73,27 @@ class UpdateTests(unittest.TestCase):
         (self.old / (updates.INDEX + "-wal")).write_bytes(b"pending")
         with self.assertRaises(tg.Error):
             updates.snapshot(self.a)
+
+    def test_project_links_and_unassigned_chats_survive_merge(self):
+        project = str(uuid.uuid4())
+        with contextlib.closing(sqlite3.connect(self.old / updates.INDEX)) as db, db:
+            db.execute("UPDATE conversation_summaries SET project_id=?, workspace_uris='file:///work'", (project,))
+        with self.assertRaisesRegex(tg.Error, "описание проекта"):
+            updates.project_links(self.a)
+        folder = self.a / ".gemini/config/projects"
+        folder.mkdir(parents=True)
+        (folder / (project + ".json")).write_text(json.dumps({"id": project}))
+        updates.migrate(self.a, self.b, self.out)
+        self.assertEqual(updates.project_links(self.out), {
+            self.ids[0]: (project, "file:///work"), self.ids[1]: ("outside-of-project", "")})
+
+        merge = updates.merge_indexes
+        def drop_links(root, other):
+            merge(root, other)
+            with contextlib.closing(sqlite3.connect(root / updates.INDEX)) as db, db:
+                db.execute("UPDATE conversation_summaries SET project_id='outside-of-project'")
+        with mock.patch.object(updates, "merge_indexes", drop_links), self.assertRaisesRegex(tg.Error, "привязки"):
+            updates.migrate(self.a, self.b, self.base / "broken")
 
     def test_project_conflict_never_overwrites(self):
         for home, data in [(self.a, "a"), (self.b, "b")]:

@@ -132,6 +132,21 @@ def inspect_history(home):
     return ids
 
 
+def project_links(home):
+    base = home / ".gemini"
+    index = base / "antigravity" / INDEX
+    with contextlib.closing(sqlite3.connect(index.as_uri() + "?immutable=1", uri=True)) as conn:
+        rows = conn.execute("SELECT conversation_id, project_id, workspace_uris FROM conversation_summaries")
+        links = {session: (project, folders) for session, project, folders in rows}
+    for project in {p for p, _ in links.values()} - {"outside-of-project", ""}:
+        if not UUID.fullmatch(project.encode()):
+            raise tg.Error("Неизвестный идентификатор проекта.")
+        path = base / "config/projects" / (project + ".json")
+        if path.is_symlink() or not path.is_file() or json.loads(path.read_text()).get("id") != project:
+            raise tg.Error("Не найдено описание проекта с нужным идентификатором.")
+    return links
+
+
 def merge_indexes(root, other):
     with contextlib.closing(sqlite3.connect(root / INDEX, uri=True)) as conn:
         conn.execute("ATTACH DATABASE ? AS extra", ((other / INDEX).as_uri() + "?immutable=1",))
@@ -183,6 +198,11 @@ def migrate(stable, preview, output, already_imported=False):
         merge_indexes(output / ".gemini/antigravity", preview / ".gemini/antigravity")
     if inspect_history(output) != a | b:
         raise tg.Error("После переноса не совпадает набор сессий.")
+    expected = project_links(stable)
+    if not already_imported:
+        expected.update(project_links(preview))
+    if project_links(output) != expected:
+        raise tg.Error("После переноса изменились привязки сессий к проектам или папкам.")
     print(f"Stable: {len(a)}, Next: {len(b)}, итог: {len(a | b)}. Ссылок только в бэкапе: {links}.")
     return a | b
 
@@ -281,6 +301,7 @@ def promote(channels):
     old = channels.get("previous", []) + [channels["active"]]
     tg.atomic_json(tg.updates_root() / "channels.json", dict(active=channels["pending"], pending=None, previous=old))
     print("Переключено. Запустите start-desktop.command из этого форка.")
+    print("Для группировки по проектам выберите Customize Sidebar → Group By → Project.")
 
 
 def recover(run, info):
