@@ -118,6 +118,42 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(Path(env["HOME"]).parent, Path(tmp))
             self.assertEqual(os.environ["CFFIXED_USER_HOME"], "/temporary-home")
 
+    def test_desktop_update_preference_is_scoped_to_managed_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            path = profile / "app_storage.json"
+            tg.prepare_desktop_profile(profile, None)
+            self.assertFalse(path.exists())
+            original = {"autoCheckForUpdates": "true", "projectsGroupBy": "project"}
+            tg.atomic_json(path, original)
+            tg.prepare_desktop_profile(profile, None)
+            self.assertEqual(json.loads(path.read_text()), original)
+            with mock.patch.object(tg, "NEXT", True):
+                tg.prepare_desktop_profile(profile, None)
+                self.assertEqual(json.loads(path.read_text()), dict(original, autoCheckForUpdates="false"))
+                with mock.patch.object(tg, "atomic_json") as write:
+                    tg.prepare_desktop_profile(profile, None)
+                    write.assert_not_called()
+            promoted = Path(tmp) / "promoted"
+            tg.prepare_desktop_profile(promoted, Path(tmp) / "desktop-home")
+            self.assertEqual(json.loads((promoted / path.name).read_text()), {"autoCheckForUpdates": "false"})
+
+    @mock.patch.object(tg, "NEXT", True)
+    def test_desktop_update_preference_refuses_corrupt_or_linked_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            path = profile / "app_storage.json"
+            for content in ("[", "[]"):
+                path.write_text(content)
+                with self.assertRaises((ValueError, tg.Error)):
+                    tg.prepare_desktop_profile(profile, None)
+                self.assertEqual(path.read_text(), content)
+            other = path.rename(profile / "other.json")
+            path.symlink_to(other)
+            with self.assertRaises(tg.Error):
+                tg.prepare_desktop_profile(profile, None)
+            self.assertEqual(other.read_text(), "[]")
+
     def test_next_rejects_redirect_to_stable(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp):
             stable, _, _ = tg.installation_paths(False)

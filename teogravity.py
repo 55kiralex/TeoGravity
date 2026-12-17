@@ -581,6 +581,22 @@ def doctor(args):
         raise Error("Сначала выполните prepare или fetch.")
 
 
+def prepare_desktop_profile(profile, home):
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not NEXT and home is None:
+        return  # The original Stable profile keeps its own update preference.
+    path = profile / "app_storage.json"
+    if profile.is_symlink() or path.is_symlink() or (path.exists() and not path.is_file()):
+        raise Error("Недопустимый путь настроек профиля.")
+    settings = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(settings, dict):
+        raise Error("Неверный формат app_storage.json. Настройки не изменены.")
+    # Electron's SettingsService stores boolean preferences as strings.
+    if settings.get("autoCheckForUpdates") != "false":
+        settings["autoCheckForUpdates"] = "false"
+        atomic_json(path, settings)
+
+
 def launch(args):
     mac_only()
     import fcntl
@@ -596,7 +612,7 @@ def launch(args):
         app, state, profile, home = desktop_paths(c)
         verify_desktop(app, state)
         executable = app / "Contents/MacOS/Antigravity"
-        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        prepare_desktop_profile(profile, home)
         with tunnel(c) as ssh:
             print("Туннель проверен:", json.dumps(trace(c["socks_port"]), ensure_ascii=False), flush=True)
             with private_log(STATE / "app.log") as log:
